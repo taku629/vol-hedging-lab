@@ -13,6 +13,8 @@ import numpy as np
 from volhedge.bs import implied_vol
 from volhedge.hedging import GreeksPnLExplain, HedgingSummary
 from volhedge.heston import HestonParams, heston_price
+from volhedge.local_vol import DupireSurface
+from volhedge.market_data import RealSurfaceCalibrationReport
 from volhedge.sabr import SABRParams, sabr_implied_vol
 
 
@@ -131,6 +133,87 @@ def plot_greeks_pnl_explain(explain: GreeksPnLExplain, out_path: Path) -> None:
     ax2.axhline(0.0, color="#64748B", lw=0.8)
     ax2.set_xlabel("Trading Day")
     ax2.set_ylabel("Residual ($)")
+    ax2.legend(fontsize=8.5)
+
+    fig.tight_layout()
+    fig.savefig(out_path, format="svg", bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_spy_real_surface(report: RealSurfaceCalibrationReport, out_path: Path) -> None:
+    _style()
+    data = report.data
+    exps = sorted(report.sabr_by_expiry.keys())
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.2), sharey=False)
+    axes_flat = axes.ravel()
+
+    for ax, exp in zip(axes_flat, exps, strict=False):
+        mask = np.array([e == exp for e in data.expiries], dtype=bool)
+        ks = data.strikes[mask]
+        ivs = data.market_ivs[mask]
+        tau = float(data.taus[mask][0])
+        fwd = data.spot * np.exp((data.rate - data.div) * tau)
+        sabr_res = report.sabr_by_expiry[exp]
+
+        sabr_ivs = np.array([sabr_implied_vol(fwd, float(k), tau, sabr_res.params) for k in ks])
+        heston_ivs = np.array(
+            [
+                implied_vol(
+                    heston_price(data.spot, float(k), tau, data.rate, report.heston.params, "call", data.div),
+                    data.spot,
+                    float(k),
+                    tau,
+                    data.rate,
+                    "call",
+                    data.div,
+                )
+                for k in ks
+            ]
+        )
+
+        ax.scatter(ks / data.spot * 100.0, ivs * 100.0, color="#0F172A", s=34, zorder=5, label="SPY Market IV")
+        ax.plot(ks / data.spot * 100.0, sabr_ivs * 100.0, color="#0D9488", lw=2.0, label=f"SABR ({sabr_res.rmse_vol_bps:.0f}bp)")
+        ax.plot(ks / data.spot * 100.0, heston_ivs * 100.0, color="#DC2626", lw=1.8, ls="--", label="Heston Global")
+        ax.set_title(f"SPY {exp} (T={tau * 365:.0f}d, S={data.spot:.1f})")
+        ax.set_xlabel("Moneyness K/S (%)")
+        ax.set_ylabel("Implied Vol (%)")
+        ax.legend(fontsize=8)
+
+    fig.suptitle(
+        f"Real SPY Option Chain Calibration (Global Heston RMSE = {report.heston.rmse_vol_bps:.1f} bps)",
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, format="svg", bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_dupire_local_vol(surf: DupireSurface, spot: float, out_path: Path) -> None:
+    _style()
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.5))
+    m_pct = surf.strikes / spot * 100.0
+    colors = ["#0F172A", "#1E3A5F", "#0D9488", "#D97706", "#DC2626", "#7C3AED"]
+
+    for i in [0, 2, len(surf.taus) - 1]:
+        t = surf.taus[i]
+        c = colors[i % len(colors)]
+        ax1.plot(m_pct, surf.implied_vol[i] * 100.0, color=c, lw=1.6, ls="--", label=f"IV T={t:.2f}y")
+        ax1.plot(m_pct, surf.local_vol[i] * 100.0, color=c, lw=2.2, label=f"Local Vol T={t:.2f}y")
+    ax1.set_title("Dupire Local Volatility vs Implied Volatility")
+    ax1.set_xlabel("Moneyness K/S (%)")
+    ax1.set_ylabel("Volatility (%)")
+    ax1.legend(ncol=2, fontsize=8)
+
+    for i in [0, 2, len(surf.taus) - 1]:
+        t = surf.taus[i]
+        c = colors[i % len(colors)]
+        ax2.plot(m_pct, surf.rnd_density[i], color=c, lw=2.0, label=f"RND T={t:.2f}y")
+    ax2.set_title(
+        f"Breeden-Litzenberger RND (Butterfly/Cal Violations: {surf.butterfly_violations}/{surf.calendar_violations})"
+    )
+    ax2.set_xlabel("Moneyness K/S (%)")
+    ax2.set_ylabel("Risk-Neutral Density q(K, T)")
     ax2.legend(fontsize=8.5)
 
     fig.tight_layout()

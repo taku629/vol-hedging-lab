@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from volhedge.bs import bs_greeks, bs_price, implied_vol
+from volhedge.exotics import compare_exotics_heston_vs_bsm
 from volhedge.hedging import HedgingConfig, compute_greeks_pnl_explain, run_dynamic_hedging
 from volhedge.heston import HestonParams, calibrate_heston, heston_price, simulate_heston_paths
+from volhedge.local_vol import compute_dupire_surface
+from volhedge.market_data import calibrate_real_surface
 from volhedge.sabr import SABRParams, calibrate_sabr, sabr_bartlett_delta, sabr_implied_vol
 
 
@@ -106,3 +111,43 @@ def test_greeks_pnl_explain_captures_over_98_percent_variance() -> None:
     )
     assert exp.r_squared > 0.98
     assert np.allclose(exp.actual_dv, exp.explained_dv + exp.unexplained_dv, atol=1e-12)
+
+
+def test_real_spy_surface_dupire_and_exotics() -> None:
+    csv_path = Path(__file__).resolve().parents[1] / "data" / "spy_option_chain.csv"
+    report = calibrate_real_surface(csv_path, sabr_beta=0.5)
+    # Real SPY option chain should calibrate cleanly with negative spot-vol correlation
+    assert report.heston.rmse_vol_bps < 200.0
+    assert report.heston.params.rho < -0.2
+    for res in report.sabr_by_expiry.values():
+        assert res.rmse_vol_bps < 100.0
+
+    # Dupire local volatility surface from calibrated Heston must be arbitrage-free
+    surf = compute_dupire_surface(
+        spot=report.data.spot,
+        rate=report.data.rate,
+        params=report.heston.params,
+        strikes=np.linspace(0.90 * report.data.spot, 1.10 * report.data.spot, 9),
+        taus=np.array([0.20, 0.50, 0.80]),
+        div=report.data.div,
+    )
+    assert surf.butterfly_violations == 0
+    assert surf.calendar_violations == 0
+    assert np.all(np.isfinite(surf.local_vol))
+
+    # Exotic pricing under Heston vs BSM produces positive, finite prices with tight MC SE
+    exotics = compare_exotics_heston_vs_bsm(
+        spot=100.0,
+        strike=100.0,
+        tau=0.50,
+        rate=0.04,
+        params=HestonParams(kappa=2.2, theta=0.045, xi=0.50, rho=-0.70, v0=0.04),
+        n_paths=4000,
+        n_steps=63,
+        seed=42,
+    )
+    assert len(exotics) == 3
+    for ex in exotics:
+        assert ex.heston_price > 0.0
+        assert ex.bsm_price > 0.0
+        assert ex.heston_se < 0.25

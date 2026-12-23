@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from volhedge.bs import implied_vol
+from volhedge.exotics import compare_exotics_heston_vs_bsm
 from volhedge.hedging import (
     HedgeStrategy,
     HedgingConfig,
@@ -21,10 +22,14 @@ from volhedge.heston import (
     heston_price,
     simulate_heston_paths,
 )
+from volhedge.local_vol import compute_dupire_surface
+from volhedge.market_data import calibrate_real_surface
 from volhedge.plots import (
+    plot_dupire_local_vol,
     plot_greeks_pnl_explain,
     plot_hedging_error_dist,
     plot_sabr_heston_smile,
+    plot_spy_real_surface,
 )
 from volhedge.sabr import calibrate_sabr, sabr_bartlett_delta
 
@@ -135,6 +140,75 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_real_surface(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = calibrate_real_surface(args.csv, sabr_beta=0.5)
+    h = report.heston.params
+    d = report.data
+
+    print("=== Real SPY Option Surface Calibration ===")
+    print(f"Snapshot: {d.asof} | Spot={d.spot:.2f} | Quotes={len(d.strikes)} across {len(report.sabr_by_expiry)} expiries")
+    for exp, res in sorted(report.sabr_by_expiry.items()):
+        print(
+            f"  SABR {exp}: alpha={res.params.alpha:.3f}, rho={res.params.rho:+.3f}, "
+            f"nu={res.params.nu:.3f} | RMSE={res.rmse_vol_bps:.1f} bps"
+        )
+    print(
+        f"Global Heston: kappa={h.kappa:.2f}, theta={h.theta:.4f}, xi={h.xi:.3f}, "
+        f"rho={h.rho:+.3f}, v0={h.v0:.4f} | RMSE={report.heston.rmse_vol_bps:.1f} bps | Feller={report.heston.feller_satisfied}"
+    )
+
+    surf = compute_dupire_surface(d.spot, d.rate, h, div=d.div)
+    print(
+        f"Dupire Local Vol Surface: Butterfly violations={surf.butterfly_violations} | "
+        f"Calendar violations={surf.calendar_violations}"
+    )
+
+    exotics = compare_exotics_heston_vs_bsm(
+        spot=d.spot,
+        strike=d.spot,
+        tau=0.50,
+        rate=d.rate,
+        params=h,
+        div=d.div,
+        n_paths=args.paths,
+        seed=args.seed,
+    )
+    print("Exotic Pricing under Calibrated Heston vs ATM-Matched BSM (6M ATM):")
+    for ex in exotics:
+        print(
+            f"  - {ex.product:<28s}: Heston=${ex.heston_price:6.2f} (±{ex.heston_se:.2f}) | "
+            f"BSM=${ex.bsm_price:6.2f} (±{ex.bsm_se:.2f}) | Diff={ex.model_diff:+.2f}"
+        )
+
+    if not args.no_plots:
+        fig_dir = Path(args.figures_dir) if args.figures_dir else out_dir
+        fig_dir.mkdir(parents=True, exist_ok=True)
+        plot_spy_real_surface(report, fig_dir / "spy_real_surface.svg")
+        plot_dupire_local_vol(surf, d.spot, fig_dir / "dupire_local_vol.svg")
+        print(f"Saved 2 real-surface/Dupire SVG figures to {fig_dir}")
+
+    payload = {
+        "asof": d.asof,
+        "spot": d.spot,
+        "heston_rmse_bps": report.heston.rmse_vol_bps,
+        "dupire_butterfly_violations": surf.butterfly_violations,
+        "dupire_calendar_violations": surf.calendar_violations,
+        "exotics": [
+            {
+                "product": e.product,
+                "heston_price": e.heston_price,
+                "bsm_price": e.bsm_price,
+                "model_diff": e.model_diff,
+            }
+            for e in exotics
+        ],
+    }
+    (out_dir / "real_surface_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="volhedge")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -145,6 +219,16 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--out", type=str, default="results")
     p_run.add_argument("--figures-dir", type=str, default=None)
     p_run.set_defaults(func=_cmd_run)
+
+    p_real = sub.add_parser("real-surface", help="Calibrate SABR/Heston to real SPY option chain, compute Dupire Local Vol & exotics.")
+    p_real.add_argument("--csv", type=str, default="data/spy_option_chain.csv")
+    p_real.add_argument("--paths", type=int, default=6000)
+    p_real.add_argument("--seed", type=int, default=42)
+    p_real.add_argument("--no-plots", action="store_true")
+    p_real.add_argument("--out", type=str, default="results")
+    p_real.add_argument("--figures-dir", type=str, default=None)
+    p_real.set_defaults(func=_cmd_real_surface)
+
     args = parser.parse_args(argv)
     return int(args.func(args))
 

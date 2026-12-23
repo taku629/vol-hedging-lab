@@ -160,6 +160,49 @@ def calibrate_heston(
     )
 
 
+def calibrate_heston_scattered(
+    spot: float,
+    rate: float,
+    strikes: np.ndarray,
+    taus: np.ndarray,
+    market_vols: np.ndarray,
+    div: float = 0.0,
+) -> HestonCalibrationResult:
+    """Calibrate Heston (kappa, theta, xi, rho, v0) to arbitrary 1D scattered (K, T, IV) quotes."""
+    k_arr = np.asarray(strikes, dtype=float)
+    t_arr = np.asarray(taus, dtype=float)
+    v_arr = np.asarray(market_vols, dtype=float)
+
+    atm_var = float(np.median(v_arr) ** 2)
+    x0 = np.array([2.5, atm_var, 0.55, -0.70, atm_var], dtype=float)
+    lower = np.array([0.1, 0.002, 0.05, -0.98, 0.002], dtype=float)
+    upper = np.array([15.0, 0.50, 2.5, 0.50, 0.50], dtype=float)
+
+    def residuals(x: np.ndarray) -> np.ndarray:
+        p = HestonParams(float(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]))
+        errs = np.empty(len(k_arr), dtype=float)
+        for idx in range(len(k_arr)):
+            px = heston_price(spot, float(k_arr[idx]), float(t_arr[idx]), rate, p, "call", div)
+            try:
+                iv = implied_vol(px, spot, float(k_arr[idx]), float(t_arr[idx]), rate, "call", div)
+            except ValueError:
+                iv = float(v_arr[idx]) + 0.5
+            errs[idx] = iv - float(v_arr[idx])
+        return errs
+
+    sol = least_squares(residuals, x0=x0, bounds=(lower, upper), method="trf", max_nfev=80)
+    p_opt = HestonParams(
+        float(sol.x[0]), float(sol.x[1]), float(sol.x[2]), float(sol.x[3]), float(sol.x[4])
+    )
+    err_bps = residuals(sol.x) * 1e4
+    return HestonCalibrationResult(
+        params=p_opt,
+        rmse_vol_bps=float(np.sqrt(np.mean(err_bps**2))),
+        max_abs_err_bps=float(np.max(np.abs(err_bps))),
+        feller_satisfied=p_opt.satisfies_feller,
+    )
+
+
 def simulate_heston_paths(
     spot0: float,
     tau: float,

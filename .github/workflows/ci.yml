@@ -30,4 +30,6 @@ jobs:
         run: pytest -v
 
       - name: Smoke-run CLI
-        run: volhedge run --paths 200 --no-plots --out /tmp/volhedge-ci
+        run: |
+          volhedge run --paths 200 --no-plots --out /tmp/volhedge-ci
+          volhedge real-surface --csv data/spy_option_chain.csv --paths 2000 --no-plots --out /tmp/volhedge-ci
